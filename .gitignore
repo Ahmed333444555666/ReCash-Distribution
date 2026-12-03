@@ -1,0 +1,34 @@
+# Application files
+/ApplicationFiles/
+
+# Generated files
+/BuildOutput/
+/Temp/
+/Logs/
+/LocalSettings/
+
+# Archives
+*.zip
+*.rar
+*.7z
+
+# Security
+*.key
+*.pem
+*.pfx
+.env
+.env.*
+tokens.json
+credentials.json
+
+# Visual Studio
+.vs/
+bin/
+obj/
+*.user
+*.suo
+
+# Windows
+Thumbs.db
+desktop.ini
+*.log
