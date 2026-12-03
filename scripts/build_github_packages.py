@@ -434,7 +434,13 @@ for package in packages:
         ]
     }
 
+    folder_prefix = ""
+
+    if package["packageType"] == "full":
+        folder_prefix = Path(name).stem + "/"
+
     print(f"Building {name}", flush=True)
+    print(f"Package root: {folder_prefix or '(none)'}", flush=True)
 
     try:
 
@@ -452,13 +458,13 @@ for package in packages:
 
                 archive.write(
                     CACHE / f"{digest}.bin",
-                    arcname=record["path"]
+                    arcname=folder_prefix + record["path"]
                 )
 
 
 
         expected = {
-            record["path"]: record
+            folder_prefix + record["path"]: record
             for record in files
         }
 
@@ -540,5 +546,6 @@ for result in results:
     )
 
 print("All four packages built and verified successfully.")
+
 
 
