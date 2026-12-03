@@ -455,10 +455,7 @@ for package in packages:
                     arcname=record["path"]
                 )
 
-            archive.writestr(
-                "_distribution/release.json",
-                json.dumps(metadata, ensure_ascii=False, indent=2)
-            )
+
 
         expected = {
             record["path"]: record
@@ -470,23 +467,16 @@ for package in packages:
             names = archive.namelist()
 
             require(
-                len(names) == len(files) + 1,
+                len(names) == len(files),
                 "Archive count mismatch"
             )
 
             require(
-                set(names) == set(expected) | {
-                    "_distribution/release.json"
-                },
+                set(names) == set(expected),
                 "Archive entries mismatch"
             )
 
-            require(
-                json.loads(
-                    archive.read("_distribution/release.json")
-                ) == metadata,
-                "Archive metadata mismatch"
-            )
+
 
             for path, record in expected.items():
 
@@ -550,4 +540,5 @@ for result in results:
     )
 
 print("All four packages built and verified successfully.")
+
 
