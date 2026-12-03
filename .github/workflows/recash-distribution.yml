@@ -1,0 +1,161 @@
+﻿name: ReCash Distribution Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (example: v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: recash-distribution-build
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate release request
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release version"
+            exit 1
+          fi
+
+          if [[ "$GH_REPO" != "Ahmed333444555666/ReCash-Distribution" ]]; then
+            echo "Unexpected repository"
+            exit 1
+          fi
+
+          if [[ ! -f "manifests/$RELEASE_VERSION.json" ]]; then
+            echo "Release manifest not found"
+            exit 1
+          fi
+
+      - name: Build and verify four packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/build_github_packages.py "$RELEASE_VERSION"
+
+      - name: Create draft release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+
+          if grep -Fxq "$RELEASE_VERSION" <<< "$releases"; then
+            echo "Release already exists. Existing release preserved."
+            exit 1
+          fi
+
+          gh release create "$RELEASE_VERSION" \
+            --repo "$GH_REPO" \
+            --target "$GITHUB_SHA" \
+            --draft \
+            --latest=false \
+            --title "ReCash $RELEASE_VERSION" \
+            --notes "Verified distribution packages. Manual activation required."
+
+      - name: Upload verified packages to draft
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          folder="BuildOutput/$RELEASE_VERSION"
+
+          gh release upload "$RELEASE_VERSION" \
+            "$folder/ReCash-MySQL.zip" \
+            "$folder/ReCash-Access.zip" \
+            "$folder/ReCash-MySQL-Update.zip" \
+            "$folder/ReCash-Access-Update.zip" \
+            "$folder/package-checksums.json" \
+            --repo "$GH_REPO"
+
+      - name: Verify draft release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gh release view "$RELEASE_VERSION" \
+            --repo "$GH_REPO" \
+            --json isDraft,isPrerelease,assets,tagName \
+            > release-status.json
+
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          folder = Path("BuildOutput") / version
+
+          status = json.loads(
+              Path("release-status.json").read_text()
+          )
+
+          if not status["isDraft"]:
+              raise RuntimeError("Release is not a draft")
+
+          if status["tagName"] != version:
+              raise RuntimeError("Tag mismatch")
+
+          expected = {
+              "ReCash-MySQL.zip",
+              "ReCash-Access.zip",
+              "ReCash-MySQL-Update.zip",
+              "ReCash-Access-Update.zip",
+              "package-checksums.json"
+          }
+
+          assets = {
+              item["name"]: item
+              for item in status["assets"]
+          }
+
+          if set(assets) != expected:
+              raise RuntimeError("Release assets mismatch")
+
+          for name in expected:
+
+              path = folder / name
+
+              if path.stat().st_size != assets[name]["size"]:
+                  raise RuntimeError(f"Asset size mismatch: {name}")
+
+              with path.open("rb") as stream:
+                  digest = hashlib.file_digest(
+                      stream, "sha256"
+                  ).hexdigest()
+
+              if assets[name].get("digest") != "sha256:" + digest:
+                  raise RuntimeError(f"Asset digest mismatch: {name}")
+
+              print(f"Verified release asset: {name}")
+
+          print("All release assets verified")
+          print("Draft release created successfully")
+          print("Automatic activation: False")
+          PY
+
