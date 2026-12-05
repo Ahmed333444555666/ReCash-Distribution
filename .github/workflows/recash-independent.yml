@@ -1,0 +1,48 @@
+name: ReCash independent package
+run-name: ReCash ${{ inputs.release }} ${{ inputs.phase }} ${{ inputs.request }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Distribution draft tag
+        required: true
+        type: string
+      phase:
+        description: Build, activate, check or delete overlay, or run synthetic QA
+        required: true
+        type: choice
+        options: [build, activate, check-overlay, delete-overlay, selftest]
+      request:
+        description: Request identifier
+        required: true
+        type: string
+      digest:
+        description: Approved state digest for activation
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: recash-distribution-build
+  cancel-in-progress: false
+
+jobs:
+  distribute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run distribution phase
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECASH_REPOSITORY: ${{ github.repository }}
+          RECASH_RELEASE: ${{ inputs.release }}
+          RECASH_PHASE: ${{ inputs.phase }}
+          RECASH_REQUEST: ${{ inputs.request }}
+          RECASH_APPROVED_DIGEST: ${{ inputs.digest }}
+        run: python3 scripts/recash_independent.py
