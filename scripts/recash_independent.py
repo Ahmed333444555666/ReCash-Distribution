@@ -215,9 +215,16 @@ def build(remote, release, plan, plan_asset):
     restore = selection.get("restore")
     reports = {}
     archives = {}
+    expected_assets = {}
     for package_id, name in NAMES.items():
         path = remote.folder / name
         if package_id != package:
+            previous_asset = asset_record(base_assets[name])
+            expected_assets[name] = previous_asset
+            if name in assets:
+                existing = asset_record(assets[name])
+                require(all(existing[k] == previous_asset[k] for k in ("size", "digest")), f"Existing preserved ZIP differs: {name}")
+                continue
             remote.download(base_assets[name], path)
         elif restore:
             original = remote.api(f"releases/{restore['releaseId']}")
@@ -229,6 +236,8 @@ def build(remote, release, plan, plan_asset):
             build_zip(remote, package, selection["files"], path)
         require(0 < path.stat().st_size < MAX_ASSET, f"Invalid archive size: {name}")
         archives[name] = path
+        if name not in expected_assets:
+            expected_assets[name] = {"size": path.stat().st_size, "digest": "sha256:" + digest(path)}
 
     for name, path in archives.items():
         if name not in assets:
@@ -236,8 +245,7 @@ def build(remote, release, plan, plan_asset):
     assets = remote.assets(release["id"])
     for package_id, name in NAMES.items():
         received = asset_record(assets[name])
-        require(received["size"] == archives[name].stat().st_size and
-                received["digest"] == "sha256:" + digest(archives[name]), f"Remote archive differs: {name}")
+        require(all(received[k] == expected_assets[name][k] for k in ("size", "digest")), f"Remote archive differs: {name}")
         previous = plan["sources"][package_id]
         package_state = {key: value for key, value in previous.items() if key != "asset"}
         if package_id == package:
@@ -326,6 +334,31 @@ def verify_legacy_distribution(remote, release, version, assets):
         require(row.get("verified") is True and asset["size"] == row["size"] and
                 asset["digest"] == "sha256:" + row["sha256"].lower(), "Legacy ZIP mismatch")
     return {key: release["tag_name"] for key in NAMES}
+
+
+def cancel_distribution_draft(remote, tag):
+    require(re.fullmatch(TAG, tag), "Invalid distribution tag")
+    release = remote.draft(tag)
+    active = remote.api("releases/latest")
+    require(release["draft"] and release["id"] != active["id"], "Only an unpublished non-active draft can be cancelled")
+    active_assets = remote.assets(active["id"])
+    before = {name: asset_record(active_assets[name]) for name in NAMES.values()}
+    assets = remote.assets(release["id"])
+    require("recash-plan.json" in assets and set(assets) <= {"recash-plan.json", "recash-state.json", *NAMES.values()}, "Unrecognized draft; cancellation blocked")
+    plan = remote.read_asset(assets["recash-plan.json"], "cancel-plan.json")
+    require(plan.get("repository") == remote.repository and plan.get("tag") == tag and plan.get("schema") == 1 and set(plan.get("sources", {})) == set(NAMES) and plan["selected"]["id"] in NAMES, "Draft plan identity mismatch")
+    if "recash-state.json" in assets:
+        state = remote.read_asset(assets["recash-state.json"], "cancel-state.json")
+        verify_state(remote, release, state, assets["recash-plan.json"]["digest"])
+    # Recheck immediately before mutation in the same Actions concurrency group.
+    fresh = remote.draft(tag)
+    require(fresh["id"] == release["id"] and fresh["draft"] and remote.api("releases/latest")["id"] == active["id"], "Draft or active release changed")
+    gh("api", "--method", "DELETE", f"{remote.endpoint}/releases/{release['id']}")
+    require(all(r["id"] != release["id"] for r in all_releases(remote)), "Draft cancellation not confirmed")
+    latest = remote.api("releases/latest")
+    after = remote.assets(latest["id"])
+    require(latest["id"] == active["id"] and all(asset_record(after[name]) == before[name] for name in NAMES.values()), "Active distribution changed concurrently")
+    print(f"DRAFT CANCELLED {tag}; four active ZIP assets unchanged")
 
 
 def check_overlay_deletion(remote, version, apply=False):
@@ -450,7 +483,8 @@ def check_overlay_deletion(remote, version, apply=False):
     gh("api", "--method", "DELETE", f"{remote.endpoint}/releases/{target['id']}")
     require(all(r["id"] != target["id"] for r in all_releases(remote)), "Deletion not confirmed")
     latest = remote.api("releases/latest")
-    require(latest["id"] == active["id"] and all(asset_record(remote.assets(latest["id"])[name]) == asset_record(active_assets[name])
+    latest_assets = remote.assets(latest["id"])
+    require(latest["id"] == active["id"] and all(asset_record(latest_assets[name]) == asset_record(active_assets[name])
             for name in NAMES.values()), "Active distribution changed concurrently")
     print(f"OVERLAY DELETED {version}; all four active ZIP assets unchanged")
 
@@ -543,7 +577,30 @@ def overlay_selftest():
         except RuntimeError: pass
         else: raise AssertionError("Deleted version still usable")
         require(fixture.active in fixture.releases, "Active release changed")
-        print("OVERLAY SELFTEST PASSED: four ZIP layouts, link protection, preflight, isolated deletion, tombstone")
+        pending = Fixture(root)
+        draft_tag = "recash-dist-" + "b"*32
+        draft = {"id": 3, "tag_name": draft_tag, "draft": True, "prerelease": False}
+        pending.releases.append(draft)
+        pending.draft = lambda tag: draft
+        original_assets = pending.assets
+        pending.assets = lambda identifier: {"recash-plan.json": asset("recash-plan.json", 50)} if identifier == 3 else original_assets(identifier)
+        original_read = pending.read_asset
+        pending.read_asset = lambda record, name: {"repository": pending.repository, "tag": draft_tag, "schema": 1, "selected": {"id": "mysql-update", "sharedVersion": "v1.0.3"}, "sources": {key: {"sharedVersion": "v1.0.1"} for key in NAMES}} if record["id"] == 50 else original_read(record, name)
+        def cancel_gh(*args, **kwargs):
+            require(args == ("api", "--method", "DELETE", pending.endpoint+"/releases/3"), "Unexpected cancellation write")
+            pending.releases.remove(draft)
+            pending.mutations.append(("delete",3))
+            return b""
+        draft["draft"] = False
+        with unittest.mock.patch(__name__+".gh", side_effect=cancel_gh):
+            try: cancel_distribution_draft(pending, draft_tag)
+            except RuntimeError: pass
+            else: raise AssertionError("Published release cancellation accepted")
+            require(not pending.mutations, "Rejected cancellation mutated state")
+            draft["draft"] = True
+            cancel_distribution_draft(pending, draft_tag)
+        require(pending.mutations == [("delete",3)] and pending.active in pending.releases and pending.target in pending.releases, "Cancellation changed other releases")
+        print("OVERLAY SELFTEST PASSED: four ZIP layouts, link protection, preflight, isolated deletion, tombstone, explicit draft cancellation")
 
 
 def main():
@@ -561,6 +618,9 @@ def main():
         remote = GitHub(repository, Path(directory))
         if phase in {"check-overlay", "delete-overlay"}:
             check_overlay_deletion(remote, tag[8:], phase == "delete-overlay")
+            return
+        if phase == "cancel-draft":
+            cancel_distribution_draft(remote, tag)
             return
         require(re.fullmatch(TAG, tag), "Invalid package tag")
         release = remote.draft(tag)

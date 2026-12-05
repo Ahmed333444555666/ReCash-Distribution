@@ -12,7 +12,7 @@ on:
         description: Build, activate, check or delete overlay, or run synthetic QA
         required: true
         type: choice
-        options: [build, activate, check-overlay, delete-overlay, selftest]
+        options: [build, activate, check-overlay, delete-overlay, cancel-draft, selftest]
       request:
         description: Request identifier
         required: true
